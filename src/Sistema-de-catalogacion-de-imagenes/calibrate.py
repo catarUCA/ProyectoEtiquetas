@@ -11,7 +11,7 @@ TEST_DIR = os.path.join(os.path.dirname(__file__), "pruebas")
 OUTPUT = os.path.join(os.path.dirname(__file__), "source", "Sistema-de-catalogacion-de-imagenes", "calibration.json")
 API = f"{BACKEND_URL}/api"
 
-PHASES = ["ocr", "crop", "describe", "index"]
+PHASES = ["crop", "dedup", "ocr", "describe", "index"]
 
 
 def get_size_mb(path):
@@ -51,10 +51,9 @@ def main():
         size_mb = get_size_mb(img_path)
         print(f"\n--- Calibrando {fname} ({size_mb:.2f} MB) ---")
 
-        # Fase 1: Upload + OCR
-        print("  Fase 1: Upload + OCR...")
+        # Fase 1: Upload (ingesta, sin OCR)
+        print("  Fase 1: Upload...")
         with open(img_path, "rb") as fh:
-            t0 = time.time()
             r = requests.post(
                 f"{API}/upload/batch/upload",
                 files=[("files", (fname, fh, "image/jpeg"))],
@@ -63,9 +62,6 @@ def main():
             r.raise_for_status()
             events = read_sse(r)
         session_id = events[-1].get("session_id")
-        ocr_s = time.time() - t0
-        ocr_s_mb = ocr_s / size_mb if size_mb else 0
-        print(f"    {ocr_s:.1f}s -> {ocr_s_mb:.2f} s/MB")
 
         if not session_id:
             print("   ERROR: sin session_id")
@@ -98,12 +94,40 @@ def main():
             crop_accepted = accepted
         print(f"    {crop_s:.1f}s -> {crop_s_mb:.2f} s/MB")
 
+        # Fase 2b: Dedup
+        print("  Fase 2b: Dedup...")
+        t0 = time.time()
+        r = requests.post(
+            f"{API}/upload/batch/dedup",
+            json={"session_id": session_id, "accepted": crop_accepted},
+            timeout=300, stream=True
+        )
+        r.raise_for_status()
+        read_sse(r)
+        dedup_s = time.time() - t0
+        dedup_s_mb = dedup_s / size_mb if size_mb else 0
+        print(f"    {dedup_s:.1f}s -> {dedup_s_mb:.2f} s/MB")
+
+        # Fase 2c: OCR (sobre la etiqueta recortada)
+        print("  Fase 2c: OCR...")
+        t0 = time.time()
+        r = requests.post(
+            f"{API}/upload/batch/ocr",
+            json={"session_id": session_id, "accepted": crop_accepted},
+            timeout=300, stream=True
+        )
+        r.raise_for_status()
+        read_sse(r)
+        ocr_s = time.time() - t0
+        ocr_s_mb = ocr_s / size_mb if size_mb else 0
+        print(f"    {ocr_s:.1f}s -> {ocr_s_mb:.2f} s/MB")
+
         # Fase 3: Describe
         print("  Fase 3: Describe...")
         t0 = time.time()
         r = requests.post(
             f"{API}/upload/batch/describe",
-            json={"session_id": session_id},
+            json={"session_id": session_id, "accepted": crop_accepted},
             timeout=600, stream=True
         )
         r.raise_for_status()
@@ -129,13 +153,10 @@ def main():
         sessions.append({
             "filename": fname,
             "size_mb": size_mb,
-            "ocr_s": ocr_s,
-            "ocr_s_mb": ocr_s_mb,
-            "crop_s": crop_s,
             "crop_s_mb": crop_s_mb,
-            "desc_s": desc_s,
+            "dedup_s_mb": dedup_s_mb,
+            "ocr_s_mb": ocr_s_mb,
             "desc_s_mb": desc_s_mb,
-            "index_s": index_s,
             "index_s_mb": index_s_mb,
         })
 

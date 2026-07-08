@@ -91,7 +91,7 @@ def _drain_heartbeat(queue: asyncio.Queue):
 
 def _phase_range(calib, phase: str):
     weights = calib["weights"]
-    order = ["ocr", "crop", "describe", "index"]
+    order = ["crop", "dedup", "ocr", "describe", "index"]
     idx = order.index(phase)
     base = sum(weights[order[i]] for i in range(idx))
     return base, weights[phase]
@@ -109,19 +109,17 @@ def _estimated_s(calib, phase: str, size_mb: float) -> float:
 
 
 # =====================================================
-# Phase 1: Upload + OCR on original images
+# Phase 1: Upload (ingesta de imagenes originales)
+# El OCR se ejecuta mas adelante, sobre la etiqueta ya recortada.
 # =====================================================
 @router.post("/batch/upload")
-async def upload_and_ocr(
+async def upload_batch(
     request: Request,
     files: List[UploadFile] = File(...),
     session_id: Optional[str] = Form(None),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No se recibieron archivos")
-
-    calib = _get_calibration(request)
-    base_pct, phase_weight = _phase_range(calib, "ocr")
 
     valid_data = []
     for file in files:
@@ -130,83 +128,29 @@ async def upload_and_ocr(
         content = await file.read()
         valid_data.append((file.filename, content))
 
-    loop = asyncio.get_event_loop()
     final_session_id = session_id or str(uuid.uuid4())
     total = len(valid_data)
     _current_image["total"] = total
-    _current_image["phase"] = "ocr"
+    _current_image["phase"] = "upload"
     _current_image["processed"] = 0
 
     async def event_stream():
         episode_data = {}
-        processed = 0
         success = 0
-        errors = []
-        hb_queue = asyncio.Queue()
-        stop_event = asyncio.Event()
-        hb_task = asyncio.create_task(_heartbeat_loop(hb_queue, stop_event))
 
-        for idx, (filename, img_bytes) in enumerate(valid_data):
-            _current_image["processed"] = processed
-            size_mb = len(img_bytes) * _mb
-            estimated_s = _estimated_s(calib, "ocr", size_mb)
+        for filename, img_bytes in valid_data:
+            _debug_save("original", filename, img_bytes)
+            episode_data[filename] = {"orig_bytes": img_bytes}
+            success += 1
+            _current_image["processed"] = success
 
-            _current_image["filename"] = filename
-            _current_image["phase"] = "ocr"
-            _current_image["started_at"] = time.time()
-            _current_image["estimated_s"] = estimated_s
-            _current_image["base_pct"] = base_pct
-            _current_image["phase_weight"] = phase_weight
-
-            try:
-                _debug_save("original", filename, img_bytes)
-
-                ocr_text = await loop.run_in_executor(
-                    PROCESSING_EXECUTOR,
-                    ocr_image_bytes,
-                    img_bytes
-                )
-
-                _debug_save("ocr", filename, img_bytes, ocr_text)
-
-                episode_data[filename] = {"orig_bytes": img_bytes, "ocr_text": ocr_text}
-                success += 1
-                processed += 1
-                _current_image["processed"] = processed
-
-                for hb in _drain_heartbeat(hb_queue):
-                    yield f"data: {json.dumps(hb)}\n\n"
-
-                event = json.dumps({
-                    "filename": filename, "ok": True,
-                    "ocr_text": ocr_text,
-                    "processed": success, "total": total,
-                    "image_progress": base_pct + phase_weight,
-                    "phase": "ocr",
-                })
-
-            except Exception as e:
-                logger.error(f"Error OCR {filename}: {e}")
-                episode_data[filename] = {"orig_bytes": img_bytes, "ocr_text": f"[ERROR: {str(e)[:100]}]"}
-                for hb in _drain_heartbeat(hb_queue):
-                    yield f"data: {json.dumps(hb)}\n\n"
-                event = json.dumps({
-                    "filename": filename, "ok": False,
-                    "ocr_text": f"[ERROR: {str(e)[:100]}]",
-                    "processed": success, "total": total,
-                    "image_progress": base_pct + phase_weight,
-                    "phase": "ocr",
-                })
-
+            event = json.dumps({
+                "filename": filename, "ok": True,
+                "processed": success, "total": total,
+                "phase": "upload",
+            })
             yield f"data: {event}\n\n"
             await asyncio.sleep(0)
-
-        stop_event.set()
-        hb_task.cancel()
-        try:
-            await hb_task
-        except asyncio.CancelledError:
-            pass
 
         with _sessions_lock:
             _sessions[final_session_id] = episode_data
@@ -348,8 +292,276 @@ async def crop_batch(request: Request, body: AcceptRequest):
     )
 
 
+# =====================================================
+# Phase 2b: Deteccion de duplicados sobre la etiqueta recortada
+# Se ejecuta justo despues del recorte, antes del OCR y la descripcion,
+# para descartar duplicados sin gastar OCR ni generacion de descripcion.
+# =====================================================
+@router.post("/batch/dedup")
+async def dedup_batch(request: Request, body: AcceptRequest):
+    from PIL import Image as PILImage
+
+    calib = _get_calibration(request)
+    base_pct, phase_weight = _phase_range(calib, "dedup")
+
+    retrieval_system = request.app.state.retrieval_system
+
+    with _sessions_lock:
+        session_data = _sessions.get(body.session_id, None)
+
+    if session_data is None:
+        raise HTTPException(status_code=404, detail="Sesion no encontrada o expirada")
+
+    accepted = {fn: data for fn, data in session_data.items() if fn in body.accepted}
+    total = len(accepted)
+    _current_image["total"] = total
+    _current_image["phase"] = "dedup"
+    _current_image["processed"] = 0
+    loop = asyncio.get_event_loop()
+
+    async def event_stream():
+        processed = 0
+        duplicates = 0
+        hb_queue = asyncio.Queue()
+        stop_event = asyncio.Event()
+        hb_task = asyncio.create_task(_heartbeat_loop(hb_queue, stop_event))
+
+        for filename, data in accepted.items():
+            _current_image["processed"] = processed
+            if "image_bytes" not in data:
+                # El recorte fallo: no se puede comprobar duplicidad, se deja pasar.
+                processed += 1
+                _current_image["processed"] = processed
+                yield f"data: {json.dumps({'filename': filename, 'ok': True, 'duplicate': False, 'processed': processed, 'total': total, 'image_progress': base_pct + phase_weight, 'phase': 'dedup'})}\n\n"
+                continue
+
+            size_mb = _img_size_mb(data)
+            estimated_s = _estimated_s(calib, "dedup", size_mb)
+
+            _current_image["filename"] = filename
+            _current_image["phase"] = "dedup"
+            _current_image["started_at"] = time.time()
+            _current_image["estimated_s"] = estimated_s
+            _current_image["base_pct"] = base_pct
+            _current_image["phase_weight"] = phase_weight
+
+            is_duplicate = False
+            try:
+                png_bytes = data["image_bytes"]
+
+                # Se calcula el vector CLIP una sola vez y se guarda para reutilizarlo al indexar.
+                clip_vector = await loop.run_in_executor(
+                    PROCESSING_EXECUTOR,
+                    retrieval_system._embed_image,
+                    base64.b64encode(png_bytes).decode()
+                )
+                session_data[filename]["clip_vector"] = clip_vector
+
+                if retrieval_system.last_image_id > 0:
+                    results = await loop.run_in_executor(
+                        PROCESSING_EXECUTOR,
+                        retrieval_system.search_by_image,
+                        png_bytes, 1
+                    )
+                    for existing_path, similarity in results:
+                        if similarity > 0.95:
+                            try:
+                                ssim_score = preprocesadoV3.compare_image(
+                                    PILImage.open(io.BytesIO(png_bytes)), existing_path
+                                )
+                            except Exception as ssim_err:
+                                logger.warning(f"SSIM fallo para {filename}: {ssim_err}")
+                                continue
+                            if ssim_score > 0.9:
+                                is_duplicate = True
+                                session_data[filename]["is_duplicate"] = True
+
+                                buf_preview = io.BytesIO()
+                                preview = PILImage.open(io.BytesIO(png_bytes))
+                                preview.thumbnail((400, 400))
+                                preview.save(buf_preview, format="PNG")
+                                b64_preview = base64.b64encode(buf_preview.getvalue()).decode()
+
+                                duplicates += 1
+                                break
+
+                processed += 1
+                _current_image["processed"] = processed
+
+                for hb in _drain_heartbeat(hb_queue):
+                    yield f"data: {json.dumps(hb)}\n\n"
+
+                if is_duplicate:
+                    event = json.dumps({
+                        "filename": filename, "ok": True,
+                        "duplicate": True,
+                        "new_preview": b64_preview,
+                        "existing_path": existing_path,
+                        "processed": processed, "total": total,
+                        "image_progress": base_pct + phase_weight,
+                        "phase": "dedup",
+                    })
+                else:
+                    session_data[filename]["is_duplicate"] = False
+                    event = json.dumps({
+                        "filename": filename, "ok": True,
+                        "duplicate": False,
+                        "processed": processed, "total": total,
+                        "image_progress": base_pct + phase_weight,
+                        "phase": "dedup",
+                    })
+
+            except Exception as e:
+                logger.error(f"Error dedup {filename}: {e}")
+                # Ante un error de comprobacion se deja pasar la imagen (no se bloquea la subida).
+                processed += 1
+                _current_image["processed"] = processed
+                for hb in _drain_heartbeat(hb_queue):
+                    yield f"data: {json.dumps(hb)}\n\n"
+                event = json.dumps({
+                    "filename": filename, "ok": True,
+                    "duplicate": False,
+                    "processed": processed, "total": total,
+                    "image_progress": base_pct + phase_weight,
+                    "phase": "dedup",
+                })
+
+            yield f"data: {event}\n\n"
+            await asyncio.sleep(0)
+
+        stop_event.set()
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
+
+        yield f"data: {json.dumps({'done': True, 'session_id': body.session_id, 'total': total, 'duplicates': duplicates})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        }
+    )
+
+
+# =====================================================
+# Phase 2c: OCR sobre la etiqueta ya recortada
+# (antes se hacia sobre la imagen original en la fase de subida).
+# =====================================================
+@router.post("/batch/ocr")
+async def ocr_batch(request: Request, body: AcceptRequest):
+    calib = _get_calibration(request)
+    base_pct, phase_weight = _phase_range(calib, "ocr")
+
+    with _sessions_lock:
+        session_data = _sessions.get(body.session_id, None)
+
+    if session_data is None:
+        raise HTTPException(status_code=404, detail="Sesion no encontrada o expirada")
+
+    accepted = {fn: data for fn, data in session_data.items() if fn in body.accepted}
+    total = len(accepted)
+    _current_image["total"] = total
+    _current_image["phase"] = "ocr"
+    _current_image["processed"] = 0
+    loop = asyncio.get_event_loop()
+
+    async def event_stream():
+        processed = 0
+        success = 0
+        hb_queue = asyncio.Queue()
+        stop_event = asyncio.Event()
+        hb_task = asyncio.create_task(_heartbeat_loop(hb_queue, stop_event))
+
+        for filename, data in accepted.items():
+            _current_image["processed"] = processed
+            # El OCR necesita la etiqueta recortada; si falto el recorte se salta.
+            img_bytes = data.get("image_bytes")
+            if not img_bytes:
+                session_data[filename]["ocr_text"] = "[ERROR: sin recorte]"
+                logger.error(f"Saltando OCR de {filename}: sin image_bytes (crop falló)")
+                yield f"data: {json.dumps({'filename': filename, 'ok': False, 'ocr_text': '[ERROR: sin recorte]', 'processed': success, 'total': total, 'image_progress': base_pct + phase_weight, 'phase': 'ocr'})}\n\n"
+                continue
+
+            size_mb = _img_size_mb(data)
+            estimated_s = _estimated_s(calib, "ocr", size_mb)
+
+            _current_image["filename"] = filename
+            _current_image["phase"] = "ocr"
+            _current_image["started_at"] = time.time()
+            _current_image["estimated_s"] = estimated_s
+            _current_image["base_pct"] = base_pct
+            _current_image["phase_weight"] = phase_weight
+
+            try:
+                ocr_text = await loop.run_in_executor(
+                    PROCESSING_EXECUTOR,
+                    ocr_image_bytes,
+                    img_bytes
+                )
+
+                _debug_save("ocr", filename, img_bytes, ocr_text)
+
+                session_data[filename]["ocr_text"] = ocr_text
+                success += 1
+                processed += 1
+                _current_image["processed"] = processed
+
+                for hb in _drain_heartbeat(hb_queue):
+                    yield f"data: {json.dumps(hb)}\n\n"
+
+                event = json.dumps({
+                    "filename": filename, "ok": True,
+                    "ocr_text": ocr_text,
+                    "processed": success, "total": total,
+                    "image_progress": base_pct + phase_weight,
+                    "phase": "ocr",
+                })
+
+            except Exception as e:
+                logger.error(f"Error OCR {filename}: {e}")
+                session_data[filename]["ocr_text"] = f"[ERROR: {str(e)[:100]}]"
+                for hb in _drain_heartbeat(hb_queue):
+                    yield f"data: {json.dumps(hb)}\n\n"
+                event = json.dumps({
+                    "filename": filename, "ok": False,
+                    "ocr_text": f"[ERROR: {str(e)[:100]}]",
+                    "processed": success, "total": total,
+                    "image_progress": base_pct + phase_weight,
+                    "phase": "ocr",
+                })
+
+            yield f"data: {event}\n\n"
+            await asyncio.sleep(0)
+
+        stop_event.set()
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
+
+        yield f"data: {json.dumps({'done': True, 'session_id': body.session_id, 'total': total, 'success': success})}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        }
+    )
+
+
 class DescribeRequest(BaseModel):
     session_id: str
+    accepted: Optional[List[str]] = None
 
 
 # =====================================================
@@ -368,7 +580,13 @@ async def describe_batch(request: Request, body: DescribeRequest):
     if session_data is None:
         raise HTTPException(status_code=404, detail="Sesion no encontrada o expirada")
 
-    total = len(session_data)
+    # Solo se describe el subconjunto aceptado (si no se indica, toda la sesion).
+    if body.accepted is not None:
+        target = {fn: data for fn, data in session_data.items() if fn in body.accepted}
+    else:
+        target = session_data
+
+    total = len(target)
     _current_image["total"] = total
     _current_image["phase"] = "describe"
     _current_image["processed"] = 0
@@ -382,12 +600,12 @@ async def describe_batch(request: Request, body: DescribeRequest):
         stop_event = asyncio.Event()
         hb_task = asyncio.create_task(_heartbeat_loop(hb_queue, stop_event))
 
-        for filename, data in session_data.items():
+        for filename, data in target.items():
             _current_image["processed"] = processed
             if "image_bytes" not in data:
                 errors.append(filename)
                 logger.error(f"Saltando {filename}: sin image_bytes (crop falló)")
-                yield f"data: {json.dumps({'filename': filename, 'ok': False, 'processed': 0, 'total': total, 'image_progress': 0, 'phase': 'describe'})}\n\n"
+                yield f"data: {json.dumps({'filename': filename, 'ok': False, 'processed': success, 'total': total, 'image_progress': base_pct + phase_weight, 'phase': 'describe'})}\n\n"
                 continue
             size_mb = _img_size_mb(data)
             estimated_s = _estimated_s(calib, "describe", size_mb)
@@ -528,7 +746,6 @@ async def index_batch(request: Request, body: IndexRequest):
 
     async def event_stream():
         processed = 0
-        duplicates = 0
         errors = []
         hb_queue = asyncio.Queue()
         stop_event = asyncio.Event()
@@ -541,7 +758,6 @@ async def index_batch(request: Request, body: IndexRequest):
                 logger.error(f"Saltando {filename}: sin image_bytes (crop falló)")
                 yield f"data: {json.dumps({'processed': 0, 'total': total, 'errors': errors, 'done': False, 'filename': filename, 'image_progress': base_pct + phase_weight, 'phase': 'index'})}\n\n"
                 continue
-            is_duplicate = False
             size_mb = _img_size_mb(data)
             estimated_s = _estimated_s(calib, "index", size_mb)
 
@@ -564,52 +780,15 @@ async def index_batch(request: Request, body: IndexRequest):
                         png_bytes, ocr_text
                     )
 
-                clip_vector = await loop.run_in_executor(
-                    PROCESSING_EXECUTOR,
-                    retrieval_system._embed_image,
-                    base64.b64encode(png_bytes).decode()
-                )
-
-                if not body.force and retrieval_system.last_image_id > 0:
-                    results = retrieval_system.search_by_image(png_bytes, k=1)
-                    for existing_path, similarity in results:
-                        if similarity > 0.95:
-                            try:
-                                ssim_score = preprocesadoV3.compare_image(
-                                    PILImage.open(io.BytesIO(png_bytes)), existing_path
-                                )
-                            except Exception as ssim_err:
-                                logger.warning(f"SSIM fallo para {filename}: {ssim_err}")
-                                continue
-                            if ssim_score > 0.9:
-                                buf_preview = io.BytesIO()
-                                preview = PILImage.open(io.BytesIO(png_bytes))
-                                preview.thumbnail((400, 400))
-                                preview.save(buf_preview, format="PNG")
-                                b64_preview = base64.b64encode(buf_preview.getvalue()).decode()
-
-                                duplicates += 1
-                                is_duplicate = True
-
-                                for hb in _drain_heartbeat(hb_queue):
-                                    yield f"data: {json.dumps(hb)}\n\n"
-
-                                event = json.dumps({
-                                    "processed": processed, "total": total,
-                                    "errors": errors, "done": False,
-                                    "duplicate": True,
-                                    "filename": filename,
-                                    "new_preview": b64_preview,
-                                    "existing_path": existing_path,
-                                    "image_progress": base_pct + phase_weight,
-                                    "phase": "index",
-                                })
-                                yield f"data: {event}\n\n"
-                                await asyncio.sleep(0)
-                                break
-
-                if is_duplicate:
-                    continue
+                # La deteccion de duplicados ya se hizo tras el recorte (fase dedup).
+                # Se reutiliza el vector CLIP calculado alli para no recomputarlo.
+                clip_vector = data.get("clip_vector")
+                if clip_vector is None:
+                    clip_vector = await loop.run_in_executor(
+                        PROCESSING_EXECUTOR,
+                        retrieval_system._embed_image,
+                        base64.b64encode(png_bytes).decode()
+                    )
 
                 for hb in _drain_heartbeat(hb_queue):
                     yield f"data: {json.dumps(hb)}\n\n"
@@ -636,18 +815,17 @@ async def index_batch(request: Request, body: IndexRequest):
                 for hb in _drain_heartbeat(hb_queue):
                     yield f"data: {json.dumps(hb)}\n\n"
 
-            if not is_duplicate:
-                event = json.dumps({
-                    "processed": processed, "total": total,
-                    "errors": errors,
-                    "done": (processed + duplicates + len(errors)) == total,
-                    "status": "indexed",
-                    "filename": filename,
-                    "image_progress": base_pct + phase_weight,
-                    "phase": "index",
-                })
-                yield f"data: {event}\n\n"
-                await asyncio.sleep(0)
+            event = json.dumps({
+                "processed": processed, "total": total,
+                "errors": errors,
+                "done": (processed + len(errors)) == total,
+                "status": "error" if filename in errors else "indexed",
+                "filename": filename,
+                "image_progress": base_pct + phase_weight,
+                "phase": "index",
+            })
+            yield f"data: {event}\n\n"
+            await asyncio.sleep(0)
 
         stop_event.set()
         hb_task.cancel()
@@ -656,7 +834,7 @@ async def index_batch(request: Request, body: IndexRequest):
         except asyncio.CancelledError:
             pass
 
-        yield f"data: {json.dumps({'done': True, 'processed': processed, 'total': total, 'errors': errors, 'duplicates': duplicates})}\n\n"
+        yield f"data: {json.dumps({'done': True, 'processed': processed, 'total': total, 'errors': errors})}\n\n"
 
     return StreamingResponse(
         event_stream(),
