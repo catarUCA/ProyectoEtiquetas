@@ -1,8 +1,9 @@
-from fastapi import APIRouter, Request, Query, HTTPException
+from fastapi import APIRouter, Request, Query, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 import os
 from api.database import get_labels_for_images
+from api.routes_auth import get_current_user, require_admin_or_uploader
 
 router = APIRouter(prefix="/images", tags=["images"])
 
@@ -20,6 +21,7 @@ class ImageResponse(BaseModel):
     score: Optional[float] = None
     created_at: Optional[str] = None
     labels: List[LabelResponse] = []
+    tags: List[str] = []
 
 class ImagesListResponse(BaseModel):
     images: List[ImageResponse]
@@ -30,6 +32,12 @@ class ImagesListResponse(BaseModel):
 
 class UpdateDescriptionRequest(BaseModel):
     description: str
+
+class TagsResponse(BaseModel):
+    tags: List[str]
+
+class SetTagsRequest(BaseModel):
+    tags: List[str]
 
 
 @router.get("", response_model=ImagesListResponse)
@@ -62,7 +70,8 @@ async def get_images(
             title=filename,
             description=payload.get('image_description', ''),
             created_at=payload.get('indexed_at'),
-            labels=[LabelResponse(**l) for l in labels_map.get(img_id, [])]
+            labels=[LabelResponse(**l) for l in labels_map.get(img_id, [])],
+            tags=payload.get('tags', []) or [],
         ))
 
     return ImagesListResponse(
@@ -116,5 +125,52 @@ async def delete_image(
     try:
         retrieval_system.delete_images([image_id])
         return {"message": "Imagen eliminada correctamente", "id": image_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# =====================================================
+# Tags aplicados directamente a las etiquetas en Qdrant
+# (sistema paralelo al de labels relacionales).
+# =====================================================
+@router.get("/tags", response_model=TagsResponse)
+async def get_all_image_tags(request: Request, user=Depends(get_current_user)):
+    retrieval_system = request.app.state.retrieval_system
+    return TagsResponse(tags=retrieval_system.get_all_tags())
+
+
+@router.get("/{image_id}/tags", response_model=TagsResponse)
+async def get_image_tags(image_id: int, request: Request, user=Depends(get_current_user)):
+    retrieval_system = request.app.state.retrieval_system
+    result = retrieval_system.client.retrieve(
+        collection_name=retrieval_system.image_collection,
+        ids=[image_id],
+        with_payload=True,
+        with_vectors=False,
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="Imagen no encontrada")
+    return TagsResponse(tags=result[0].payload.get("tags", []) or [])
+
+
+@router.put("/{image_id}/tags", response_model=TagsResponse)
+async def set_image_tags(
+    image_id: int,
+    body: SetTagsRequest,
+    request: Request,
+    user=Depends(require_admin_or_uploader),
+):
+    retrieval_system = request.app.state.retrieval_system
+    # Normaliza: recorta, descarta vacios y duplicados (sin distinguir mayusculas), conservando orden.
+    seen = set()
+    clean = []
+    for t in body.tags:
+        s = (t or "").strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            clean.append(s)
+    try:
+        retrieval_system.set_tags(image_id, clean)
+        return TagsResponse(tags=clean)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

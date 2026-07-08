@@ -10,10 +10,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 
-ALLOWED_ORIGINS = {
-    "http://localhost:3300",
-    "https://sibila.uca.es",
-}
+def _configured_origins() -> set[str]:
+    raw = os.getenv(
+        "ALLOWED_ORIGINS",
+        "http://localhost:3000,http://localhost:3300,http://localhost:5173",
+    )
+    return {origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()}
+
+
+ALLOWED_ORIGINS = _configured_origins()
 
 from api.database import get_db, init_db
 from jose import jwt, JWTError
@@ -68,13 +73,7 @@ async def origin_block_middleware(request: Request, call_next):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://localhost:3300",
-        "https://a22.uca.es",
-        "https://sibila.uca.es",
-    ],
+    allow_origins=sorted(ALLOWED_ORIGINS),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -141,8 +140,8 @@ async def startup_event():
     except Exception as e:
         logger.warning(f"No se pudo cargar calibration.json ({e}), usando defaults")
         app.state.calibration = {
-            "ratios_s_per_mb": {"ocr": 8.0, "crop": 4.0, "describe": 16.0, "index": 6.0},
-            "weights": {"ocr": 0.235, "crop": 0.118, "describe": 0.471, "index": 0.176},
+            "ratios_s_per_mb": {"crop": 4.0, "dedup": 3.0, "ocr": 8.0, "describe": 16.0, "index": 6.0},
+            "weights": {"crop": 0.108, "dedup": 0.081, "ocr": 0.216, "describe": 0.432, "index": 0.163},
             "reference_mb": 3.5,
             "calibrated_at": "defaults",
             "samples": 0,
