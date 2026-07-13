@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 ALLOWED_ORIGINS = {
     "http://localhost:3300",
     "https://sibila.uca.es",
+    "https://etiquetaspacoodero.com",
 }
 
 from api.database import get_db, init_db
@@ -74,6 +75,7 @@ app.add_middleware(
         "http://localhost:3300",
         "https://a22.uca.es",
         "https://sibila.uca.es",
+        "https://etiquetaspacoodero.com",
     ],
     allow_credentials=True,
     allow_methods=["*"],

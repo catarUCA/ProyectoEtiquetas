@@ -135,7 +135,7 @@ class background_removal:
         relacion = (tam[0] * tam[1]) / (tam_i[0] * tam_i[1]) * 100
 
         if relacion > 20:
-            if rotacion < 10 or rotacion > 80:
+            if abs(rotacion) < 5 or abs(rotacion) > 85:
                 rect = cv2.boxPoints(rect)
                 cornersRect = np.intp(rect)
 
@@ -196,6 +196,9 @@ async def crop(req: CropRequest):
 
         if result is None:
             return CropResponse(success=False, error="No se pudo detectar etiqueta")
+
+        if result.mode == 'RGBA':
+            result = result.convert('RGB')
 
         buf = io.BytesIO()
         result.save(buf, format="JPEG", optimize=True)
