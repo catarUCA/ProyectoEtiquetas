@@ -171,13 +171,14 @@ async def serve_thumb(filename: str, token: str = Query(None)):
     return FileResponse(path)
 
 
-from api import routes_auth, routes_images, routes_search, routes_upload, routes_admin
+from api import routes_auth, routes_images, routes_search, routes_upload, routes_admin, routes_afinador
 
 app.include_router(routes_auth.router, prefix="/api")
 app.include_router(routes_images.router, prefix="/api")
 app.include_router(routes_search.router, prefix="/api")
 app.include_router(routes_upload.router, prefix="/api")
 app.include_router(routes_admin.router, prefix="/api")
+app.include_router(routes_afinador.router, prefix="/api")
 
 
 @app.get("/api/public/random-image")
