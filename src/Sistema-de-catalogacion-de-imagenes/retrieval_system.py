@@ -84,6 +84,7 @@ def _rank_unique_labels(hits):
                 "segment_rank": segment_rank,
                 "path": hit.payload["path"],
                 "text": hit.payload["segment_text"],
+                "score": hit.score,
             }
 
     ordered = sorted(

@@ -32,8 +32,8 @@ services:
       - ${DEBUG_DIR_HOST:-C:/Users/User/Documents/ProyectoEtiquetas/debug}:/app/debug
       - hf_cache:/root/.cache/huggingface
     networks:
-      - red-proyecto
-      - proyectocontabilidad_contabilidad-network
+      - red-etiquetas
+      - red-contabilidad
     restart: unless-stopped
 
   rembg-service:
@@ -49,7 +49,7 @@ services:
               count: 1
               capabilities: [gpu]
     networks:
-      - red-proyecto
+      - red-etiquetas
     restart: unless-stopped
 
   # ollama:
@@ -92,8 +92,10 @@ services:
   #     - contabilidad-network
 
 networks:
-  red-proyecto:
+  red-etiquetas:
     driver: bridge
+  red-contabilidad:
+    external: true
 
 volumes:
   hf_cache:
